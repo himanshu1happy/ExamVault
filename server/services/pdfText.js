@@ -1,4 +1,14 @@
 const { PDFParse } = require('pdf-parse');
+const { getData } = require('pdf-parse/worker');
+
+// Register embedded inline worker so pdf-parse works inside Vercel serverless bundles
+try {
+    if (typeof PDFParse.setWorker === 'function' && typeof getData === 'function') {
+        PDFParse.setWorker(getData());
+    }
+} catch (err) {
+    console.warn('[pdfText] Failed to pre-register inline PDF worker:', err.message);
+}
 
 /**
  * Extracts text per page from a PDF buffer using pdf-parse v2 API.

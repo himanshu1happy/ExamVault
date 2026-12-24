@@ -488,6 +488,48 @@ const removeProfilePhoto = async (req, res) => {
     }
 };
 
+// @desc    Update authenticated user's editable profile details
+// @route   PATCH /api/auth/profile
+// @access  Private
+const updateProfileDetails = async (req, res) => {
+    try {
+        const rawDetails = req.body?.profileDetails;
+        if (!rawDetails || typeof rawDetails !== 'object') {
+            return res.status(400).json({ success: false, message: 'Invalid profile details payload.' });
+        }
+
+        const sanitizeField = (val, maxLen = 120) =>
+            typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+
+        const updatedDetails = {
+            phone: sanitizeField(rawDetails.phone, 30),
+            institution: sanitizeField(rawDetails.institution, 120),
+            targetExam: sanitizeField(rawDetails.targetExam, 80),
+            city: sanitizeField(rawDetails.city, 80),
+            studyTime: sanitizeField(rawDetails.studyTime, 80)
+        };
+
+        const user = await User.findByIdAndUpdate(
+            req.user._id,
+            { $set: { profileDetails: updatedDetails } },
+            { new: true }
+        );
+
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        res.status(200).json({
+            success: true,
+            message: 'Profile details updated successfully.',
+            user: toPublicUser(user)
+        });
+    } catch (error) {
+        console.error('Update profile details error:', error);
+        res.status(500).json({ success: false, message: 'Failed to update profile details.' });
+    }
+};
+
 module.exports = {
     registerUser,
     verifyOTP,
@@ -495,6 +537,7 @@ module.exports = {
     loginUser,
     getCurrentUser,
     getSavedPapers,
+    updateProfileDetails,
     forgotPassword,
     resetPassword,
     uploadProfilePhoto,

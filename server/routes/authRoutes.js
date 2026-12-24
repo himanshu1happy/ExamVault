@@ -9,6 +9,7 @@ const {
     loginUser,
     getCurrentUser,
     getSavedPapers,
+    updateProfileDetails,
     forgotPassword,
     resetPassword,
     uploadProfilePhoto,
@@ -20,6 +21,7 @@ router.post('/verify-otp', verifyOTP);
 router.post('/resend-otp', resendOTP);
 router.post('/login', loginUser);
 router.get('/me', protect, getCurrentUser);
+router.patch('/profile', protect, updateProfileDetails);
 router.get('/saved-papers', protect, getSavedPapers);
 router.post('/forgot-password', forgotPassword);
 router.post('/reset-password/:token', resetPassword);

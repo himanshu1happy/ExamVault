@@ -4,6 +4,9 @@ node_modules/
 # Environment variables (SUPER SECRET)
 .env
 
+# Vercel deployment folder
+.vercel
+
 # Uploaded files (Taaki test PDFs aur images upload na ho jayein)
 uploads/
 public/uploads/

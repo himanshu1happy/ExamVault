@@ -20,7 +20,8 @@ const {
     reindexPaper,
     getPaperIndexStatus,
     editPaperDetails,
-    replaceSolutionPdf
+    replaceSolutionPdf,
+    getCloudinaryUploadSignature
 } = require('../controllers/paperController');
 
 const uploadPaperFiles = upload.fields([
@@ -30,19 +31,45 @@ const uploadPaperFiles = upload.fields([
 ]);
 
 const handlePaperUpload = (req, res, next) => {
+    if (!req.is('multipart/form-data')) {
+        return next();
+    }
     uploadPaperFiles(req, res, (error) => {
         if (!error) {
             return next();
         }
 
         console.error('Multer upload error:', error.code, error.message);
-        const statusCode = error.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        const statusCode = error.code === 'LIMIT_FILE_SIZE' ? 400 : 400;
+        const message = error.code === 'LIMIT_FILE_SIZE'
+            ? 'PDF must be under 10 MB'
+            : (error.message || 'File upload failed. Only PDFs up to 10MB and images up to 3MB are allowed.');
         return res.status(statusCode).json({
             success: false,
-            message: error.message || 'File upload failed. Only PDFs up to 20MB and images up to 3MB are allowed.'
+            message
         });
     });
 };
+
+const handleSolutionReplaceUpload = (req, res, next) => {
+    if (!req.is('multipart/form-data')) {
+        return next();
+    }
+    upload.single('solutionFile')(req, res, (error) => {
+        if (!error) {
+            return next();
+        }
+        console.error('Multer solution replace error:', error.code, error.message);
+        const message = error.code === 'LIMIT_FILE_SIZE'
+            ? 'PDF must be under 10 MB'
+            : (error.message || 'Solution upload failed.');
+        return res.status(400).json({ success: false, message });
+    });
+};
+
+// Admin signature route for large direct Cloudinary uploads (must precede /:id)
+router.post('/upload-signature', protect, admin, getCloudinaryUploadSignature);
+router.post('/upload', protect, admin, handlePaperUpload, uploadPaper);
 
 // Standard Routes
 router.get('/', getPapers);
@@ -66,9 +93,8 @@ router.delete('/:id/comments/:commentId', protect, admin, deleteComment);
 
 // Admin-only upload & RAG indexing management
 router.patch('/:id', protect, admin, editPaperDetails);
-router.post('/upload', protect, admin, handlePaperUpload, uploadPaper);
 router.post('/:id/reindex', protect, admin, reindexPaper);
 router.get('/:id/index-status', protect, admin, getPaperIndexStatus);
-router.post('/:id/replace-solution', protect, admin, upload.single('solutionFile'), replaceSolutionPdf);
+router.post('/:id/replace-solution', protect, admin, handleSolutionReplaceUpload, replaceSolutionPdf);
 
 module.exports = router;

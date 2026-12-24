@@ -1,9 +1,83 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Paper = require('../models/Paper');
 const User = require('../models/User');
 const Chunk = require('../models/Chunk');
+const cloudinary = require('../config/cloudinary');
 const { uploadBuffer, deleteFile } = require('../utils/cloudinaryUpload');
 const { indexPaper, isPaperIndexing } = require('../services/indexPaper');
+const { runInBackground } = require('../utils/backgroundTask');
+
+const isTrustedCloudinaryUrl = (url) => {
+    if (typeof url !== 'string' || !url.trim()) return false;
+    try {
+        const parsed = new URL(url.trim());
+        const cloudName = String(process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') {
+            return false;
+        }
+        if (cloudName && !parsed.pathname.startsWith(`/${cloudName}/`)) {
+            return false;
+        }
+        return true;
+    } catch (err) {
+        return false;
+    }
+};
+
+// @desc    Generate a signed Cloudinary upload payload for large direct browser uploads (Admin Only)
+// @route   POST /api/papers/upload-signature
+// @access  Admin
+const getCloudinaryUploadSignature = async (req, res) => {
+    try {
+        const kind = req.body?.kind;
+        const folderMap = {
+            paper: { folder: 'ExamVault_Vault/papers', resourceType: 'raw', prefix: 'paper' },
+            solution: { folder: 'ExamVault_Vault/solutions', resourceType: 'raw', prefix: 'solution' },
+            thumbnail: { folder: 'ExamVault_Vault/thumbnails', resourceType: 'image', prefix: 'thumb' }
+        };
+
+        const config = folderMap[kind];
+        if (!config) {
+            return res.status(400).json({ success: false, message: 'Invalid upload kind specified.' });
+        }
+
+        const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+        const apiKey = process.env.CLOUDINARY_API_KEY;
+        const apiSecret = process.env.CLOUDINARY_API_SECRET;
+        if (!cloudName || !apiKey || !apiSecret) {
+            return res.status(500).json({ success: false, message: 'Cloudinary configuration is missing on server.' });
+        }
+
+        const timestamp = Math.round(Date.now() / 1000);
+        const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+        const publicId = config.resourceType === 'raw'
+            ? `${config.prefix}-${uniqueSuffix}.pdf`
+            : `${config.prefix}-${uniqueSuffix}`;
+
+        const paramsToSign = {
+            folder: config.folder,
+            public_id: publicId,
+            timestamp
+        };
+
+        const signature = cloudinary.utils.api_sign_request(paramsToSign, apiSecret);
+
+        res.status(200).json({
+            success: true,
+            signature,
+            timestamp,
+            folder: config.folder,
+            publicId,
+            resourceType: config.resourceType,
+            cloudName,
+            apiKey
+        });
+    } catch (error) {
+        console.error('Upload signature generation error:', error);
+        res.status(500).json({ success: false, message: 'Failed to prepare file upload.' });
+    }
+};
 
 // @desc    Get all papers with optional filters (Exam Type, Year) with Pagination & Computed Likes/Dislikes
 // @route   GET /api/papers
@@ -236,20 +310,39 @@ const uploadPaper = async (req, res) => {
         }
 
         const paperFile = req.files?.paperFile?.[0];
-        if (!paperFile || !paperFile.buffer) {
+        const preUploadedPdfUrl = typeof req.body?.pdfUrl === 'string' ? req.body.pdfUrl.trim() : '';
+        const preUploadedPdfPublicId = typeof req.body?.pdfPublicId === 'string' ? req.body.pdfPublicId.trim() : '';
+
+        if ((!paperFile || !paperFile.buffer) && !preUploadedPdfUrl) {
             return res.status(400).json({ success: false, message: 'Question Paper PDF is required.' });
         }
 
-        // 2. Cloudinary Uploads
-        const paperUpload = await uploadBuffer(paperFile.buffer, {
-            folder: 'ExamVault_Vault/papers',
-            resourceType: 'raw',
-            publicIdPrefix: 'paper'
-        });
-        uploadedFiles.push(paperUpload);
+        if (!paperFile && !isTrustedCloudinaryUrl(preUploadedPdfUrl)) {
+            return res.status(400).json({ success: false, message: 'Invalid Question Paper PDF URL.' });
+        }
+
+        // 2. Cloudinary Uploads (either server buffer upload or pre-uploaded trusted Cloudinary URLs)
+        let paperUpload;
+        if (paperFile && paperFile.buffer) {
+            paperUpload = await uploadBuffer(paperFile.buffer, {
+                folder: 'ExamVault_Vault/papers',
+                resourceType: 'raw',
+                publicIdPrefix: 'paper'
+            });
+            uploadedFiles.push(paperUpload);
+        } else {
+            paperUpload = {
+                url: preUploadedPdfUrl,
+                publicId: preUploadedPdfPublicId,
+                resourceType: 'raw'
+            };
+        }
 
         let solutionUpload = null;
         const solutionFile = req.files?.solutionFile?.[0];
+        const preUploadedSolUrl = typeof req.body?.solutionUrl === 'string' ? req.body.solutionUrl.trim() : '';
+        const preUploadedSolPublicId = typeof req.body?.solutionPublicId === 'string' ? req.body.solutionPublicId.trim() : '';
+
         if (solutionFile && solutionFile.buffer) {
             solutionUpload = await uploadBuffer(solutionFile.buffer, {
                 folder: 'ExamVault_Vault/solutions',
@@ -257,10 +350,22 @@ const uploadPaper = async (req, res) => {
                 publicIdPrefix: 'solution'
             });
             uploadedFiles.push(solutionUpload);
+        } else if (preUploadedSolUrl) {
+            if (!isTrustedCloudinaryUrl(preUploadedSolUrl)) {
+                return res.status(400).json({ success: false, message: 'Invalid Solution PDF URL.' });
+            }
+            solutionUpload = {
+                url: preUploadedSolUrl,
+                publicId: preUploadedSolPublicId,
+                resourceType: 'raw'
+            };
         }
 
         let thumbnailUpload = null;
         const thumbnailFile = req.files?.thumbnail?.[0];
+        const preUploadedThumbUrl = typeof req.body?.thumbnailUrl === 'string' ? req.body.thumbnailUrl.trim() : '';
+        const preUploadedThumbPublicId = typeof req.body?.thumbnailPublicId === 'string' ? req.body.thumbnailPublicId.trim() : '';
+
         if (thumbnailFile && thumbnailFile.buffer) {
             thumbnailUpload = await uploadBuffer(thumbnailFile.buffer, {
                 folder: 'ExamVault_Vault/thumbnails',
@@ -268,9 +373,18 @@ const uploadPaper = async (req, res) => {
                 publicIdPrefix: 'thumb'
             });
             uploadedFiles.push(thumbnailUpload);
+        } else if (preUploadedThumbUrl) {
+            if (!isTrustedCloudinaryUrl(preUploadedThumbUrl)) {
+                return res.status(400).json({ success: false, message: 'Invalid Thumbnail URL.' });
+            }
+            thumbnailUpload = {
+                url: preUploadedThumbUrl,
+                publicId: preUploadedThumbPublicId,
+                resourceType: 'image'
+            };
         }
 
-        // 3. Database Persistence (RAG indexing deferred to Stage 4)
+        // 3. Database Persistence
         const newPaper = await Paper.create({
             title: cleanTitle,
             examType,
@@ -295,15 +409,17 @@ const uploadPaper = async (req, res) => {
             data: newPaper
         });
 
-        // Trigger RAG indexing in the background with memory buffers
+        // Trigger RAG indexing in the background (uses Vercel waitUntil when running on Vercel)
         const paperFileObj = req.files && req.files.paperFile && req.files.paperFile[0];
         const solutionFileObj = req.files && req.files.solutionFile && req.files.solutionFile[0];
-        indexPaper(newPaper._id, {
-            questionBuffer: paperFileObj ? paperFileObj.buffer : null,
-            solutionBuffer: solutionFileObj ? solutionFileObj.buffer : null
-        }).catch(err => {
-            console.error(`Background RAG indexing initiation error for paper ${newPaper._id}:`, err);
-        });
+        runInBackground(
+            indexPaper(newPaper._id, {
+                questionBuffer: paperFileObj ? paperFileObj.buffer : null,
+                solutionBuffer: solutionFileObj ? solutionFileObj.buffer : null
+            }).catch(err => {
+                console.error(`Background RAG indexing initiation error for paper ${newPaper._id}:`, err);
+            })
+        );
     } catch (error) {
         // Rollback uploaded Cloudinary files if DB creation fails
         for (const file of uploadedFiles) {
@@ -562,9 +678,11 @@ const reindexPaper = async (req, res) => {
             });
         }
 
-        indexPaper(paper._id, {}).catch(err => {
-            console.error(`Background reindexing error for paper ${paper._id}:`, err);
-        });
+        runInBackground(
+            indexPaper(paper._id, {}).catch(err => {
+                console.error(`Background reindexing error for paper ${paper._id}:`, err);
+            })
+        );
 
         res.status(202).json({
             success: true,
@@ -669,16 +787,31 @@ const replaceSolutionPdf = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Paper not found.' });
         }
 
-        if (!req.file || !req.file.buffer) {
+        const preUploadedSolUrl = typeof req.body?.solutionUrl === 'string' ? req.body.solutionUrl.trim() : '';
+        const preUploadedSolPublicId = typeof req.body?.solutionPublicId === 'string' ? req.body.solutionPublicId.trim() : '';
+
+        if ((!req.file || !req.file.buffer) && !preUploadedSolUrl) {
             return res.status(400).json({ success: false, message: 'Please provide a solution PDF file.' });
         }
 
-        // Upload new solution PDF to Cloudinary
-        const uploadResult = await uploadBuffer(req.file.buffer, {
-            folder: 'ExamVault_Solutions',
-            resourceType: 'raw',
-            publicIdPrefix: `sol_${(paper.examType || 'exam').replace(/\s+/g, '_')}_${paper.year || 'year'}`
-        });
+        let uploadResult;
+        if (req.file && req.file.buffer) {
+            // Upload new solution PDF buffer to Cloudinary
+            uploadResult = await uploadBuffer(req.file.buffer, {
+                folder: 'ExamVault_Solutions',
+                resourceType: 'raw',
+                publicIdPrefix: `sol_${(paper.examType || 'exam').replace(/\s+/g, '_')}_${paper.year || 'year'}`
+            });
+        } else {
+            if (!isTrustedCloudinaryUrl(preUploadedSolUrl)) {
+                return res.status(400).json({ success: false, message: 'Invalid Solution PDF URL.' });
+            }
+            uploadResult = {
+                url: preUploadedSolUrl,
+                publicId: preUploadedSolPublicId,
+                resourceType: 'raw'
+            };
+        }
 
         // Delete old solution PDF from Cloudinary if exists
         if (paper.solutionPublicId) {
@@ -694,12 +827,14 @@ const replaceSolutionPdf = async (req, res) => {
         paper.ragError = '';
         await paper.save();
 
-        // Trigger background re-indexing with the new solution buffer
-        indexPaper(paper._id, {
-            solutionBuffer: req.file.buffer
-        }).catch(err => {
-            console.error(`Background reindexing error after solution replacement for paper ${paper._id}:`, err);
-        });
+        // Trigger background re-indexing (uses Vercel waitUntil when running on Vercel)
+        runInBackground(
+            indexPaper(paper._id, {
+                solutionBuffer: req.file ? req.file.buffer : null
+            }).catch(err => {
+                console.error(`Background reindexing error after solution replacement for paper ${paper._id}:`, err);
+            })
+        );
 
         res.status(200).json({
             success: true,
@@ -729,5 +864,6 @@ module.exports = {
     reindexPaper,
     getPaperIndexStatus,
     editPaperDetails,
-    replaceSolutionPdf
+    replaceSolutionPdf,
+    getCloudinaryUploadSignature
 };

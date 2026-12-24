@@ -1368,6 +1368,16 @@ const cardHTML = `
                 }
             };
 
+            const applyProfileDetails = (details) => {
+                const safeDetails = details && typeof details === 'object' ? details : {};
+                Object.entries(editableProfileFields).forEach(([key, field]) => {
+                    if (field && typeof safeDetails[key] === 'string') {
+                        field.value = safeDetails[key];
+                    }
+                });
+            };
+
+            applyProfileDetails(currentUser?.profileDetails);
             applyProfilePhoto(currentUser?.photoUrl || currentUser?.profilePhoto || '');
 
             fetch(`${API_BASE}/auth/me`, { headers: getAuthHeaders() })
@@ -1380,6 +1390,7 @@ const cardHTML = `
                         profileMemberSince.textContent = formatProfileDate(currentUser.createdAt);
                     }
                     applyProfilePhoto(currentUser.photoUrl || currentUser.profilePhoto || '');
+                    applyProfileDetails(currentUser.profileDetails);
                     if (currentUser.fullname && profileFullname) {
                         profileFullname.value = currentUser.fullname;
                     }
@@ -1473,6 +1484,10 @@ const cardHTML = `
                         });
                         const data = await response.json();
                         if (!response.ok || !data.success) throw new Error(data.message || 'Unable to save profile details.');
+                        if (data.user) {
+                            currentUser = data.user;
+                            localStorage.setItem('examvault_user', JSON.stringify(currentUser));
+                        }
                         if (profileDetailsStatus) profileDetailsStatus.textContent = 'Saved';
                     } catch (error) {
                         console.error('Profile details save failed:', error);
@@ -1495,6 +1510,10 @@ const cardHTML = `
                         });
                         const data = await response.json();
                         if (!response.ok || !data.success) throw new Error(data.message || 'Unable to clear profile details.');
+                        if (data.user) {
+                            currentUser = data.user;
+                            localStorage.setItem('examvault_user', JSON.stringify(currentUser));
+                        }
                         Object.values(editableProfileFields).forEach((field) => {
                             if (field) field.value = '';
                         });
@@ -1688,22 +1707,123 @@ const cardHTML = `
             });
         }
 
+        const MAX_PDF_BYTES = 10 * 1024 * 1024;
+        const MAX_THUMB_BYTES = 3 * 1024 * 1024;
+        const SERVERLESS_DIRECT_UPLOAD_THRESHOLD = 3.5 * 1024 * 1024;
+
+        async function uploadFileDirectToCloudinary(file, kind) {
+            const sigRes = await fetch(`${API_BASE}/papers/upload-signature`, {
+                method: 'POST',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ kind })
+            });
+            const sigData = await sigRes.json();
+            if (!sigRes.ok || !sigData.success) {
+                throw new Error(sigData.message || 'Failed to get direct upload signature.');
+            }
+
+            const cloudForm = new FormData();
+            cloudForm.append('file', file);
+            cloudForm.append('api_key', sigData.apiKey);
+            cloudForm.append('timestamp', String(sigData.timestamp));
+            cloudForm.append('signature', sigData.signature);
+            cloudForm.append('folder', sigData.folder);
+            cloudForm.append('public_id', sigData.publicId);
+
+            const uploadRes = await originalFetch(
+                `https://api.cloudinary.com/v1_1/${encodeURIComponent(sigData.cloudName)}/${encodeURIComponent(sigData.resourceType)}/upload`,
+                {
+                    method: 'POST',
+                    body: cloudForm
+                }
+            );
+            const uploadJson = await uploadRes.json();
+            if (!uploadRes.ok || !uploadJson.secure_url) {
+                throw new Error(uploadJson.error?.message || 'Direct Cloudinary upload failed.');
+            }
+
+            return {
+                url: uploadJson.secure_url,
+                publicId: uploadJson.public_id
+            };
+        }
+
         const uploadForm = document.getElementById('upload-paper-form');
         if (uploadForm) {
             uploadForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 const btn = document.getElementById('upload-btn');
                 const originalText = btn.innerHTML;
+
+                const paperInput = uploadForm.querySelector('input[name="paperFile"]');
+                const solutionInput = uploadForm.querySelector('input[name="solutionFile"]');
+                const thumbInput = uploadForm.querySelector('input[name="thumbnail"]');
+
+                const paperFile = paperInput?.files?.[0] || null;
+                const solutionFile = solutionInput?.files?.[0] || null;
+                const thumbFile = thumbInput?.files?.[0] || null;
+
+                if (paperFile && paperFile.size > MAX_PDF_BYTES) {
+                    alert('PDF must be under 10 MB');
+                    return;
+                }
+                if (solutionFile && solutionFile.size > MAX_PDF_BYTES) {
+                    alert('PDF must be under 10 MB');
+                    return;
+                }
+                if (thumbFile && thumbFile.size > MAX_THUMB_BYTES) {
+                    alert('Thumbnail image must be under 3 MB');
+                    return;
+                }
+
                 btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Uploading to Vault...`;
                 btn.disabled = true;
 
-                const formData = new FormData(uploadForm);
+                const totalBytes = (paperFile?.size || 0) + (solutionFile?.size || 0) + (thumbFile?.size || 0);
+
                 try {
-                    const res = await fetch(`${API_BASE}/papers/upload`, {
-                        method: 'POST',
-                        headers: getAuthHeaders(),
-                        body: formData
-                    });
+                    let res;
+                    if (totalBytes > SERVERLESS_DIRECT_UPLOAD_THRESHOLD) {
+                        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Uploading large files to Cloudinary...`;
+                        const payload = {
+                            title: uploadForm.querySelector('[name="title"]')?.value || '',
+                            examType: uploadForm.querySelector('[name="examType"]')?.value || '',
+                            year: uploadForm.querySelector('[name="year"]')?.value || '',
+                            subject: uploadForm.querySelector('[name="subject"]')?.value || '',
+                            difficulty: uploadForm.querySelector('[name="difficulty"]')?.value || 'Moderate',
+                            videoUrl: uploadForm.querySelector('[name="videoUrl"]')?.value || ''
+                        };
+
+                        if (paperFile) {
+                            const uploadedPaper = await uploadFileDirectToCloudinary(paperFile, 'paper');
+                            payload.pdfUrl = uploadedPaper.url;
+                            payload.pdfPublicId = uploadedPaper.publicId;
+                        }
+                        if (solutionFile) {
+                            const uploadedSol = await uploadFileDirectToCloudinary(solutionFile, 'solution');
+                            payload.solutionUrl = uploadedSol.url;
+                            payload.solutionPublicId = uploadedSol.publicId;
+                        }
+                        if (thumbFile) {
+                            const uploadedThumb = await uploadFileDirectToCloudinary(thumbFile, 'thumbnail');
+                            payload.thumbnailUrl = uploadedThumb.url;
+                            payload.thumbnailPublicId = uploadedThumb.publicId;
+                        }
+
+                        res = await fetch(`${API_BASE}/papers/upload`, {
+                            method: 'POST',
+                            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify(payload)
+                        });
+                    } else {
+                        const formData = new FormData(uploadForm);
+                        res = await fetch(`${API_BASE}/papers/upload`, {
+                            method: 'POST',
+                            headers: getAuthHeaders(),
+                            body: formData
+                        });
+                    }
+
                     const data = await res.json();
                     if (res.ok && data.success) {
                         btn.innerHTML = `<i class="fa-solid fa-circle-check"></i> Upload Successful!`;
@@ -1915,8 +2035,13 @@ const cardHTML = `
                 e.preventDefault();
                 const paperId = document.getElementById('replace-solution-paper-id').value;
                 const fileInput = document.getElementById('replace-solution-file');
-                if (!fileInput.files || fileInput.files.length === 0) {
+                const file = fileInput.files && fileInput.files[0];
+                if (!file) {
                     alert('Please select a solution PDF file.');
+                    return;
+                }
+                if (file.size > MAX_PDF_BYTES) {
+                    alert('PDF must be under 10 MB');
                     return;
                 }
                 const btn = document.getElementById('replace-submit-btn');
@@ -1924,15 +2049,27 @@ const cardHTML = `
                 btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Uploading...';
                 btn.disabled = true;
 
-                const formData = new FormData();
-                formData.append('solutionFile', fileInput.files[0]);
-
                 try {
-                    const res = await fetch(`${API_BASE}/papers/${paperId}/replace-solution`, {
-                        method: 'POST',
-                        headers: getAuthHeaders(),
-                        body: formData
-                    });
+                    let res;
+                    if (file.size > SERVERLESS_DIRECT_UPLOAD_THRESHOLD) {
+                        const uploadedSol = await uploadFileDirectToCloudinary(file, 'solution');
+                        res = await fetch(`${API_BASE}/papers/${paperId}/replace-solution`, {
+                            method: 'POST',
+                            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify({
+                                solutionUrl: uploadedSol.url,
+                                solutionPublicId: uploadedSol.publicId
+                            })
+                        });
+                    } else {
+                        const formData = new FormData();
+                        formData.append('solutionFile', file);
+                        res = await fetch(`${API_BASE}/papers/${paperId}/replace-solution`, {
+                            method: 'POST',
+                            headers: getAuthHeaders(),
+                            body: formData
+                        });
+                    }
                     const json = await res.json();
                     if (res.ok && json.success) {
                         alert('Solution PDF replaced and re-indexing started.');
@@ -1943,7 +2080,7 @@ const cardHTML = `
                     }
                 } catch (err) {
                     console.error('Replace solution error:', err);
-                    alert('Network error during solution replacement.');
+                    alert(err.message || 'Network error during solution replacement.');
                 } finally {
                     btn.innerHTML = orig;
                     btn.disabled = false;

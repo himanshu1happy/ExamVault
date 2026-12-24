@@ -1,4 +1,5 @@
 const express = require('express');
+const fs = require('fs');
 const path = require('path');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -11,19 +12,33 @@ const requiredSecrets = ['JWT_SECRET', 'MONGO_URI'];
 for (const key of requiredSecrets) {
     if (!process.env[key] || process.env[key].includes('replace_with')) {
         console.error(`FATAL ERROR: ${key} is missing or still uses a placeholder.`);
+        if (!process.env.VERCEL) {
+            process.exit(1);
+        }
+    }
+}
+if (process.env.JWT_SECRET && Buffer.byteLength(process.env.JWT_SECRET, 'utf8') < 64) {
+    console.error('FATAL ERROR: JWT_SECRET must contain at least 64 random bytes. Generate it with: node -e "console.log(require(\"crypto\").randomBytes(64).toString(\"base64\"))"');
+    if (!process.env.VERCEL) {
         process.exit(1);
     }
 }
-if (Buffer.byteLength(process.env.JWT_SECRET, 'utf8') < 64) {
-    console.error('FATAL ERROR: JWT_SECRET must contain at least 64 random bytes. Generate it with: node -e "console.log(require(\"crypto\").randomBytes(64).toString(\"base64\"))"');
-    process.exit(1);
+
+if (process.env.VERCEL && !process.env.APP_URL) {
+    const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+    if (vercelHost) {
+        process.env.APP_URL = `https://${String(vercelHost).replace(/^https?:\/\//, '')}`;
+    }
 }
+
 const productionRequired = ['APP_URL', 'BREVO_API_KEY', 'BREVO_SENDER_EMAIL', 'CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET', 'GEMINI_API_KEY'];
 if (process.env.NODE_ENV === 'production') {
     for (const key of productionRequired) {
         if (!process.env[key]) {
             console.error(`FATAL ERROR: ${key} is required in production.`);
-            process.exit(1);
+            if (!process.env.VERCEL) {
+                process.exit(1);
+            }
         }
     }
 }
@@ -50,23 +65,34 @@ app.use(helmet({
             styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdnjs.cloudflare.com'],
             fontSrc: ["'self'", 'https://fonts.gstatic.com', 'https://cdnjs.cloudflare.com'],
             imgSrc: ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
-            connectSrc: ["'self'"],
+            connectSrc: ["'self'", 'https://api.cloudinary.com'],
             frameSrc: ["'self'", 'https://res.cloudinary.com'],
             objectSrc: ["'none'"],
             baseUri: ["'self'"],
             formAction: ["'self'"],
-            upgradeInsecureRequests: []
+            upgradeInsecureRequests: process.env.NODE_ENV === 'production' ? [] : null
         }
     },
     crossOriginResourcePolicy: { policy: 'cross-origin' }
 }));
 
-const allowedOrigins = [process.env.CORS_ORIGINS, process.env.APP_URL]
+const vercelOrigins = [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+]
     .filter(Boolean)
-    .join(',')
-    .split(',')
-    .map(origin => origin.trim())
-    .filter(origin => Boolean(origin));
+    .map(host => `https://${String(host).replace(/^https?:\/\//, '')}`);
+
+const allowedOrigins = [
+    ...([process.env.CORS_ORIGINS, process.env.APP_URL]
+        .filter(Boolean)
+        .join(',')
+        .split(',')
+        .map(origin => origin.trim())
+        .filter(origin => Boolean(origin))),
+    ...vercelOrigins
+];
 const isLocalDevelopmentOrigin = origin => {
     if (process.env.NODE_ENV === 'production') return false;
     try {
@@ -110,7 +136,7 @@ const authEmailLimiter = rateLimit({
     keyGenerator: req => {
         const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
         const accountKey = email ? crypto.createHash('sha256').update(email).digest('hex') : 'unknown';
-        const clientIp = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+        const clientIp = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
         return `${clientIp}:${accountKey}`;
     }
 });
@@ -122,6 +148,9 @@ app.use(['/api/auth/login', '/api/auth/register', '/api/auth/resend-otp', '/api/
 app.use(express.static(publicDir, { extensions: ['html'] }));
 app.use('/uploads', express.static(publicUploadsDir));
 app.use('/uploads', express.static(legacyUploadsDir));
+app.use('/uploads', (req, res) => {
+    res.status(404).json({ success: false, message: 'Uploaded file not found.' });
+});
 
 // 5. REQUIRE Route Handlers (Ensuring no name conflicts)
 const authRoutes = require('./server/routes/authRoutes');
@@ -129,6 +158,17 @@ const paperRoutes = require('./server/routes/paperRoutes');
 const messageRoutes = require('./server/routes/messageRoutes');
 const aiRoutes = require('./server/routes/aiRoutes');
 const adminRoutes = require('./server/routes/adminRoutes');
+
+// Ensure MongoDB connection before handling API requests (crucial for serverless cold starts)
+app.use('/api', async (req, res, next) => {
+    if (req.path === '/health') return next();
+    try {
+        await connectDB();
+        return next();
+    } catch (error) {
+        return next(error);
+    }
+});
 
 // 6. MOUNT API Endpoints
 app.use('/api/auth', authRoutes);
@@ -148,31 +188,39 @@ app.use('/api', (req, res) => {
 
 // 7. Strict Catch-All Route for SPA Frontends
 app.get('/{*splat}', (req, res) => {
-    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+    const indexPath = path.join(__dirname, 'public', 'index.html');
+    if (fs.existsSync(indexPath)) {
+        return res.sendFile(indexPath);
+    }
+    return res.status(404).json({ success: false, message: 'Route not found.' });
 });
 
 const errorHandler = require('./server/middleware/errorHandler');
 app.use(errorHandler);
 
-// 8. Start Listener only after the database is ready
-(async () => {
-    await connectDB();
+// 8. Start Listener only when run directly outside Vercel serverless
+if (require.main === module && !process.env.VERCEL) {
+    (async () => {
+        await connectDB();
 
-    // Reset any interrupted indexing tasks from previous crashes/restarts
-    const Paper = require('./server/models/Paper');
-    try {
-        const resetResult = await Paper.updateMany(
-            { ragStatus: 'pending' },
-            { ragStatus: 'failed', ragError: 'Interrupted by server restart' }
-        );
-        if (resetResult.modifiedCount > 0) {
-            console.log(`[Startup] Marked ${resetResult.modifiedCount} pending paper(s) as failed (Interrupted by server restart).`);
+        // Reset any interrupted indexing tasks from previous crashes/restarts
+        const Paper = require('./server/models/Paper');
+        try {
+            const resetResult = await Paper.updateMany(
+                { ragStatus: 'pending' },
+                { ragStatus: 'failed', ragError: 'Interrupted by server restart' }
+            );
+            if (resetResult.modifiedCount > 0) {
+                console.log(`[Startup] Marked ${resetResult.modifiedCount} pending paper(s) as failed (Interrupted by server restart).`);
+            }
+        } catch (err) {
+            console.error('[Startup] Error resetting pending papers:', err.message);
         }
-    } catch (err) {
-        console.error('[Startup] Error resetting pending papers:', err.message);
-    }
 
-    app.listen(PORT, '0.0.0.0', () => {
-        console.log(`🚀 ExamVault Stack listening operational on port ${PORT}`);
-    });
-})();
+        app.listen(PORT, '0.0.0.0', () => {
+            console.log(`🚀 ExamVault Stack listening operational on port ${PORT}`);
+        });
+    })();
+}
+
+module.exports = app;

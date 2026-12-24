@@ -10,7 +10,9 @@ const toPublicUser = (user) => ({
     fullname: user.fullname,
     email: user.email,
     role: getUserRole(user),
-    photoUrl: user.photoUrl || user.profilePhoto || ''
+    photoUrl: user.photoUrl || user.profilePhoto || '',
+    profileDetails: user.profileDetails || {},
+    createdAt: user.createdAt || null
 });
 
 module.exports = { getUserRole, toPublicUser };

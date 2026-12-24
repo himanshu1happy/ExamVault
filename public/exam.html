@@ -8,14 +8,29 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha384-iw3OoTErCYJJB9mCa8LNS2hbsQ7M3C0EpIsO/H5+EGAkPGc6rk+V8i04oW/K5xq0" crossorigin="anonymous" referrerpolicy="no-referrer">
 </head>
 <body>
-    
+    <nav class="navbar" id="navbar">
+        <div class="nav-container">
+            <a href="index.html" class="nav-logo">
+                <div class="nav-logo-icon"><i class="fa-solid fa-graduation-cap"></i></div>
+                <div class="nav-logo-text">Exam<span>Vault</span></div>
+            </a>
 
-        <div class="nav-actions">
-            <button class="btn-icon" id="theme-toggle" aria-label="Toggle Adaptive Application Theme">
-                <i class="fa-solid fa-moon"></i>
-            </button>
+            <div class="nav-links">
+                <a href="index.html" class="nav-link"><i class="fa-solid fa-house"></i> Home</a>
+                <a href="papers.html" class="nav-link"><i class="fa-solid fa-book-open"></i> Papers</a>
+                <a href="about.html" class="nav-link"><i class="fa-solid fa-circle-info"></i> About</a>
+                <a href="contact.html" class="nav-link"><i class="fa-solid fa-envelope"></i> Contact</a>
+            </div>
 
-            
+            <div class="nav-actions">
+                <button class="btn-icon" id="theme-toggle" aria-label="Toggle Adaptive Application Theme">
+                    <i class="fa-solid fa-moon"></i>
+                </button>
+
+                <div id="nav-profile-subsystem" style="display: flex; align-items: center; gap: 0.8rem;">
+                    <a href="login.html" class="btn-nav-primary" id="nav-auth-btn">Sign In</a>
+                </div>
+
                 <button class="hamburger" id="hamburger">
                     <span></span><span></span><span></span>
                 </button>
@@ -137,5 +152,6 @@
     </main>
 
     <script src="js/script.js"></script>
+    <script src="js/ai-assistant.js"></script>
 </body>
 </html>
